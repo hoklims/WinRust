@@ -132,7 +132,7 @@ pub(crate) unsafe fn open_pick(hwnd: HWND, op: Op, row: usize) {
     let top = cur.unwrap_or(0).saturating_sub(PICK_MAX / 2).min(items.len().saturating_sub(PICK_MAX));
     APP.with_borrow_mut(|a| a.pick = Some(Pick { op, row, items, cur, hover: cur, top, t0: std::time::Instant::now() }));
     if winrust_common::motion::enabled() {
-        unsafe { SetTimer(hwnd, 4, 15, None) }; // animation frames
+        unsafe { SetTimer(hwnd, 4, frame::frame_interval_ms(frame::display_refresh_hz(hwnd)), None) };
     }
 }
 
