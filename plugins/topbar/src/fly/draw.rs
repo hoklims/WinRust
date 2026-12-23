@@ -159,9 +159,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     DeleteObject(bmp);
     DeleteDC(dc);
     if BUSY.get() {
-        SetTimer(hw, 2, 16, None); // next animation frame
-    } else {
-        KillTimer(hw, 2);
+        frame::request(hw, Frame::Paint);
     }
     EndPaint(hw, &ps);
 }

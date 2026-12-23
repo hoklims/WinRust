@@ -4,7 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::{Cell, RefCell}, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::LibraryLoader::{GetProcAddress, LoadLibraryW}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
@@ -135,7 +135,13 @@ pub(super) fn list_margin() -> i32 { sc(LIST_MARGIN) }
 /// The window's DPI scale factor (1.0 at 96 DPI).
 pub(crate) fn scale() -> f32 { SCALE.get() }
 
-fn now() -> u64 { unsafe { GetTickCount64() } }
+// GetTickCount64 can give several consecutive refreshes the same time. As on the bar, keep
+// zero-initialized press timestamps well in the past even in the first frame.
+fn now() -> u64 {
+    use std::{sync::LazyLock, time::Instant};
+    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    1_000_000 + EPOCH.elapsed().as_millis() as u64
+}
 
 fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
 
@@ -181,7 +187,7 @@ fn press_t(key: i32) -> f32 {
 /// Starts a paint pass of another child window that shares the hover / press easing (details pane).
 pub(crate) fn frame_begin() { BUSY.set(false); }
 /// Ends such a pass: another frame while something still eases.
-pub(crate) fn frame_end(h: HWND) { unsafe { if BUSY.get() { SetTimer(h, 4, 16, None); } else { KillTimer(h, 4); } } }
+pub(crate) fn frame_end(h: HWND) { if BUSY.get() { frame::request(h, Frame::Paint); } }
 /// Flashes `key` like a toolbar button click (the press easing).
 pub(crate) fn press(key: i32) { PRESS.set((key, now())); }
 /// Eased hover (0..1) of an element of another child window sharing this easing.
@@ -2077,7 +2083,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
+    frame_end(hwnd);
     EndPaint(hwnd, &ps);
 }
 
@@ -2350,6 +2356,10 @@ pub unsafe fn dismiss_tip() {
 // ---------- chrome window ----------
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if frame::message(h, m, wp) == Some(Frame::Paint) {
+        InvalidateRect(h, ptr::null(), 0);
+        return 0;
+    }
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let layout_now = || {
         let mut r: RECT = std::mem::zeroed();
@@ -2360,7 +2370,6 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_PAINT => paint_chrome(h),
         WM_ERASEBKGND => return 1,
         WM_SIZE => { hide_tip(h); place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_TIMER if wp == TIP_TIMER => { KillTimer(h, TIP_TIMER); show_tip(h, HOT.get()); }
         WM_MOUSEMOVE => {
             if let Some(mut d) = TABDRAG.get() {
@@ -2567,17 +2576,6 @@ thread_local! {
     static NAV_LAST_DW: Cell<i32> = const { Cell::new(-1) };
     static NAV_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // (screen x at drag start, nav width px at drag start)
     static NAV_GRIP_HOT: Cell<bool> = const { Cell::new(false) };
-}
-
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn timeBeginPeriod(uPeriod: u32) -> u32;
-    fn timeEndPeriod(uPeriod: u32) -> u32;
-}
-
-/// Raises the timer resolution while a drag runs, so its 8 ms layout timer ticks smoothly; pair every call with `false`.
-pub(super) unsafe fn timer_precise(on: bool) {
-    if on { timeBeginPeriod(1); } else { timeEndPeriod(1); }
 }
 
 fn nav_w_cur() -> i32 {
@@ -3110,16 +3108,14 @@ unsafe fn paint_nav(hwnd: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
+    frame_end(hwnd);
     EndPaint(hwnd, &ps);
 }
 
 unsafe fn stop_nav_anim(h: HWND) {
     NAV_ANIM_T.set(0);
-    if NAV_ANIM_ON.replace(false) {
-        KillTimer(h, 5);
-        timeEndPeriod(1);
-    }
+    NAV_ANIM_ON.set(false);
+    frame::cancel(h, Frame::Step);
 }
 
 unsafe fn step_nav_anim(h: HWND) {
@@ -3135,6 +3131,7 @@ unsafe fn step_nav_anim(h: HWND) {
     } else {
         let alpha = 1.0 - (-dt * 42.0).exp();
         NAV_W_VIS.set(cur + diff * alpha);
+        frame::request(h, Frame::Step);
     }
     let mut pr: RECT = std::mem::zeroed();
     GetClientRect(GetParent(h), &mut pr);
@@ -3142,14 +3139,19 @@ unsafe fn step_nav_anim(h: HWND) {
 }
 
 pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(tick) = frame::message(h, m, wp) {
+        match tick {
+            Frame::Paint => _ = InvalidateRect(h, ptr::null(), 0),
+            Frame::Step => step_nav_anim(h),
+        }
+        return 0;
+    }
     let x = (lp & 0xFFFF) as i16 as i32;
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
     match m {
         WM_PAINT => paint_nav(h),
         WM_ERASEBKGND => return 1,
         WM_DESTROY => stop_nav_anim(h),
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
-        WM_TIMER if wp == 5 => step_nav_anim(h),
         WM_SETCURSOR => {
             if (lp & 0xFFFF) as u32 == HTCLIENT {
                 let mut pt: POINT = std::mem::zeroed();
@@ -3171,9 +3173,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 let new_w = ((start_w + (pt.x - start_x)) as f32 / SCALE.get().max(0.01)).round() as i32;
                 let clamped = clamp_nav_w(new_w, pr.right, SCALE.get());
                 if NAV_W_CUR.replace(clamped) != clamped && !NAV_ANIM_ON.replace(true) {
-                    timeBeginPeriod(1);
                     NAV_ANIM_T.set(now());
-                    SetTimer(h, 5, 8, None);
                     step_nav_anim(h);
                 }
                 return 0;

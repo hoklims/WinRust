@@ -4,6 +4,13 @@
 use super::*;
 
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(tick) = frame::message(hwnd, msg, wp) {
+        match tick {
+            Frame::Paint => _ = InvalidateRect(hwnd, null(), 0),
+            Frame::Step => bar_step(hwnd),
+        }
+        return 0;
+    }
     if msg == SNIP && matches!(wp, 0 | 1 | 3 | 6) { clip::hint::dismiss(); }
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { drop_target::bar_press(msg == WM_LBUTTONDOWN); } // a held click of our own is no file drag
     if msg == i18n::shortcuts::msg() {

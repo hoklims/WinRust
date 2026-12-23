@@ -5,6 +5,17 @@ use super::overflow::*;
 use super::vol_osd::hint_font;
 
 pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if frame::message(hwnd, msg, wp) == Some(Frame::Step) {
+        let (_, x, y) = TF_ANIM.get();
+        let e = tf_progress(0);
+        SetLayeredWindowAttributes(hwnd, 0, (255.0 * e) as u8, LWA_ALPHA);
+        SetWindowPos(hwnd, null_mut(), x, y + tf_slide(e), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, null(), 0);
+        if e < 1.0 {
+            frame::request(hwnd, Frame::Step);
+        }
+        return 0;
+    }
     if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) && IsWindowVisible(hwnd) != 0 {
         fly_refresh();
     }
@@ -117,17 +128,6 @@ pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         }
         WM_KEYDOWN if wp == VK_ESCAPE as usize => {
             hide_tray_flyout(hwnd);
-            0
-        }
-        WM_TIMER => {
-            let (_, x, y) = TF_ANIM.get();
-            let e = tf_progress(0);
-            SetLayeredWindowAttributes(hwnd, 0, (255.0 * e) as u8, LWA_ALPHA);
-            SetWindowPos(hwnd, null_mut(), x, y + tf_slide(e), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            InvalidateRect(hwnd, null(), 0);
-            if e >= 1.0 {
-                KillTimer(hwnd, 1);
-            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
