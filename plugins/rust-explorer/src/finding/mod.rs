@@ -316,9 +316,11 @@ mod unc_tests {
     #[test]
     fn a_bare_server_lists_its_shares_and_a_share_root_goes_up_to_the_server() {
         assert_eq!(unc_server(Path::new(r"\\nas")), Some("nas".into()));
+        assert_eq!(unc_server(Path::new("//nas/")), Some("nas".into()));
+        assert_eq!(unc_server(Path::new(r"\/nas")), Some("nas".into()));
         assert_eq!(unc_server(Path::new(r"\\192.168.31.248")), Some("192.168.31.248".into()));
         assert_eq!(unc_server(Path::new(r"\\nas\")), Some("nas".into()));
-        for other in [r"\\nas\media", r"\\nas\media\films", r"C:\Users", r"\\?\UNC\nas\media", r"\\.\pipe\x", r"\\", "", r"/nas"] {
+        for other in [r"\\nas\media", "//nas/media", r"\\nas\media\films", r"C:\Users", r"\\?\UNC\nas\media", r"\\.\pipe\x", r"\\", "", r"/nas"] {
             assert_eq!(unc_server(Path::new(other)), None, "{other}");
         }
         assert_eq!(unc_root_server(Path::new(r"\\nas\media")), Some("nas".into()));

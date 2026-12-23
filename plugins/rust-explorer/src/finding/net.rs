@@ -1,12 +1,13 @@
 use super::*;
 
-/// Server of a bare `\\server` (or `\\server\`) UNC path: no share part. Such a path lists the server's shares.
+/// Recognize a bare UNC server before the folder is loaded so even `//server` lists shares on the network worker.
 pub(crate) fn unc_server(p: &Path) -> Option<String> {
+    const SEP: [char; 2] = ['\\', '/'];
     let s = p.to_string_lossy();
-    let rest = s.strip_prefix(r"\\")?;
+    let rest = s.strip_prefix(SEP)?.strip_prefix(SEP)?;
     if rest.starts_with('?') || rest.starts_with('.') { return None; }
-    let rest = rest.trim_end_matches('\\');
-    if rest.is_empty() || rest.contains(['\\', '/']) { return None; }
+    let rest = rest.trim_end_matches(SEP);
+    if rest.is_empty() || rest.contains(SEP) { return None; }
     Some(rest.to_string())
 }
 

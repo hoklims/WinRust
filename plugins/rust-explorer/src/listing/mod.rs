@@ -5,6 +5,7 @@ pub(super) use load::fill_icon_groups;
 #[cfg(test)]
 pub(super) use rows::rows_of;
 
+mod folder_path;
 mod load;
 mod rows;
 mod select;

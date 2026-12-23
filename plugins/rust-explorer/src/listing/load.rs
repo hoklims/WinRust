@@ -2,7 +2,7 @@
 
 use super::rows::{changed_at, maybe_auto_calc_folder_sizes, rows_of};
 use super::select::list_view;
-use super::{bucket_name, group_on, insert_headers};
+use super::{bucket_name, folder_path, group_on, insert_headers};
 use crate::*;
 #[cfg(test)]
 use super::rows::{folder_names_for, rows_changed_from, rows_differ};
@@ -111,6 +111,7 @@ unsafe fn insert_icon_groups(list: HWND, specs: &[(String, i32)], present: [bool
 }
 
 pub(crate) fn load(h: HWND, dir: PathBuf) {
+    let dir = folder_path::normalize(dir);
     let moved = ST.with_borrow(|st| st.dir != dir);
     if moved { wm::NETWORK_NAV.bump(); }
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
