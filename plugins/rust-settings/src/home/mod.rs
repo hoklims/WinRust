@@ -51,15 +51,16 @@ pub(super) fn ease_back(t: f32) -> f32 {
 
 /// `v` closer to `target`, by the same amount per second at any frame rate; snaps when close.
 pub(super) fn approach(v: f32, target: f32, dt: f32, speed: f32) -> f32 {
-    let n = v + (target - v) * (1.0 - (-speed * dt).exp());
-    if (target - n).abs() < 0.004 { target } else { n }
+    let step = (target - v) * (1.0 - (-speed * dt).exp());
+    let n = v + step;
+    // At large scroll offsets a subpixel step can round back to v and keep the timer running.
+    if (target - n).abs() < 0.004 || (step != 0.0 && n == v) { target } else { n }
 }
 
 impl Fx {
-    pub(super) fn begin(&mut self) {
+    pub(super) fn begin(&mut self, refresh_hz: u32) {
         let now = Instant::now();
-        // after a pause the first step is one ordinary frame, not the whole pause
-        self.dt = self.frame.map_or(0.008, |f| (now - f).as_secs_f32().min(0.033));
+        self.dt = frame::step_dt(self.frame.map(|f| (now - f).as_secs_f32()), refresh_hz);
         self.frame = Some(now);
         self.moving = false;
         self.still = !winrust_common::motion::enabled();
@@ -69,6 +70,9 @@ impl Fx {
                 m.0 = now;
             }
         }
+    }
+    pub(super) fn idle(&mut self) {
+        self.frame = None;
     }
     pub(super) fn moving(&self) -> bool {
         self.moving
@@ -214,6 +218,30 @@ mod tests {
     use super::cube::{cube_cache_px, press_bucket};
 
     #[test]
+    fn first_frame_after_a_pause_uses_one_nominal_step() {
+        let last = Instant::now() - std::time::Duration::from_millis(150);
+        let mut fx = Fx { frame: Some(last), ..Fx::default() };
+        fx.begin(60);
+        assert_eq!(fx.dt, 1.0 / 60.0);
+    }
+
+    #[test]
+    fn idle_forgets_the_last_frame_even_between_close_paints() {
+        let mut fx = Fx::default();
+        fx.begin(60);
+        fx.idle();
+        assert!(fx.frame.is_none());
+        fx.begin(144);
+        assert_eq!(fx.dt, 1.0 / 144.0);
+    }
+
+    #[test]
+    fn painting_never_waits_for_the_compositor() {
+        assert!(!include_str!("../draw/paint.rs").contains("DwmFlush"));
+        assert!(!include_str!("../draw/mod.rs").contains("DwmFlush"));
+    }
+
+    #[test]
     fn home_tiles_are_hit_where_they_are_drawn() {
         for (cw, dpi, cols) in [(940, 96, 4), (700, 96, 3), (1410, 144, 4), (400, 96, 2)] {
             let t = tiles(11, cw, dpi);
@@ -258,6 +286,20 @@ mod tests {
         assert_eq!(press_bucket(0.0), 0);
         assert_eq!(press_bucket(0.5), 4);
         assert_eq!(press_bucket(2.0), 8);
+    }
+
+    #[test]
+    fn a_long_scroll_stops_requesting_frames() {
+        let mut fx = Fx { dt: 0.016, ..Fx::default() };
+        for _ in 0..200 {
+            fx.moving = false;
+            fx.scroll(80_000);
+            if !fx.moving() {
+                break;
+            }
+        }
+        assert_eq!(fx.scroll, 80_000.0);
+        assert!(!fx.moving());
     }
 
     #[test]

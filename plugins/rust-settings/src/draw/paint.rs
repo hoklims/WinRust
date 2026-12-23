@@ -4,6 +4,7 @@ use super::cache::{SCROLLED, SURFACE};
 use super::chrome::{paint_home, paint_sidebar};
 use super::rows::paint_rows;
 use super::*;
+use crate::frame::PaintFollowUp;
 
 pub(crate) unsafe fn paint(hwnd: HWND) {
     unsafe {
@@ -29,7 +30,8 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         });
         let old = SelectObject(mem, bmp);
         let t = theme();
-        home::FX.with_borrow_mut(|f| f.begin());
+        let hz = frame::display_refresh_hz(hwnd);
+        home::FX.with_borrow_mut(|f| f.begin(hz));
         let mut fast = false; // only the scroll moved
         APP.with_borrow(|a| {
             let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
@@ -211,14 +213,19 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         SelectObject(mem, old);
         DeleteDC(mem);
         EndPaint(hwnd, &ps);
-        // the next frame, at the display's own rate, only while something moves
-        // a scroll that has just stopped gets one full frame (hover, values that changed meanwhile)
-        if home::FX.with_borrow(|f| f.moving()) {
-            DwmFlush();
-            InvalidateRect(hwnd, null(), 0);
-        } else if fast {
-            SCROLLED.set(None);
-            InvalidateRect(hwnd, null(), 0);
+        match frame::next_paint_action(home::FX.with_borrow(|f| f.moving()), fast) {
+            PaintFollowUp::ScheduleNextFrame => frame::set_animating(hwnd, hz, true),
+            PaintFollowUp::FinalFullFrame => {
+                frame::set_animating(hwnd, hz, false);
+                home::FX.with_borrow_mut(|f| f.idle());
+                // Restore hover and any values skipped while scrolling.
+                SCROLLED.set(None);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            PaintFollowUp::StopAnimation => {
+                frame::set_animating(hwnd, hz, false);
+                home::FX.with_borrow_mut(|f| f.idle());
+            }
         }
     }
 }

@@ -105,6 +105,11 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 refresh_page(hwnd);
                 0
             }
+            frame::WM_ANIM_TICK => {
+                frame::ack_tick();
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_TIMER if wp == MSG_TIMER => {
                 KillTimer(hwnd, MSG_TIMER);
                 let cleared = APP.with_borrow_mut(|a| a.prompt.is_none() && a.connecting.is_none() && a.msg.take().is_some());
@@ -276,6 +281,8 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             }
             WM_KEYDOWN => on_keydown(hwnd, wp),
             WM_DESTROY => {
+                frame::shutdown();
+                KillTimer(hwnd, 4);
                 // closed during the countdown: nobody confirmed the new display settings
                 if APP.with_borrow(|a| a.pending > 0) {
                     display::revert();
