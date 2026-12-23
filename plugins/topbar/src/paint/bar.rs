@@ -17,14 +17,20 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         EndPaint(hwnd, &ps);
         return;
     }
-    BUSY.set(false);
     let alpha = bar_alpha();
     let dib = style().glass() || alpha < 255;
+    let previous = FRAME.get().bmp;
     let (dc, bits) = FRAME.with(|slot| frame_buffer(slot, wdc, cr.right, h, dib));
     if dc.is_null() {
         EndPaint(hwnd, &ps);
         return;
     }
+    // Keep the other pixels and the animation timers from the last full frame.
+    if previous == FRAME.get().bmp && !vert() && super::strip::repaint(hwnd, wdc, dc, bits, cr, ps.rcPaint, alpha) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    BUSY.set(false);
     if style().glass() && !bits.is_null() {
         std::slice::from_raw_parts_mut(bits, (cr.right * h) as usize).fill(0);
     }
@@ -181,7 +187,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         }
     });
 
-    widgets::paint(dc, l.wid.0, top, bot);
+    draw_widgets(dc, &l, top, bot);
     argus::place_tray(l.sys.0, l.sys.1, top, bot); // the tray stand-in Argus measures its strip's place from
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
     paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
