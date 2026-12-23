@@ -167,6 +167,42 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     });
 }
 
+/// Restore a strip of steady, opaque glass. A fade, tilt or cut corner needs the full compositor.
+pub(crate) unsafe fn repaint_strip(hwnd: HWND, bits: *mut u32, w: i32, strip: RECT, draw: impl FnOnce()) -> bool {
+    let (id, h) = (hwnd as isize, strip.bottom);
+    if bits.is_null() || PICTURE.get().is_some() || TILT.with_borrow(|t| t.hwnd == id && t.k > 0.0) {
+        return false;
+    }
+    CACHE.with_borrow_mut(|c| {
+        let Some(e) = c.get_mut(&id) else { return false };
+        let len = (w * h) as usize;
+        if (e.stale && e.key.gpu) || e.fade.is_some() || (e.key.w, e.key.h) != (w, h) || e.baked.len() != len || e.last.len() != len
+            || e.spans.iter().any(|&(a, b)| strip.left < a || strip.right > b) {
+            return false;
+        }
+        let rows = || (0..h).map(|y| (y * w + strip.left) as usize..(y * w + strip.right) as usize);
+        GdiFlush();
+        let frame = std::slice::from_raw_parts_mut(bits, len);
+        for r in rows() {
+            frame[r.clone()].copy_from_slice(&e.baked[r]);
+        }
+        draw();
+        GdiFlush();
+        let frame = std::slice::from_raw_parts_mut(bits, len);
+        TILT.with_borrow_mut(|t| {
+            for r in rows() {
+                let px = &mut frame[r.clone()];
+                px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                e.last[r.clone()].copy_from_slice(px);
+                if t.hwnd == id && t.frame.len() == len {
+                    t.frame[r].copy_from_slice(px);
+                }
+            }
+        });
+        true
+    })
+}
+
 /// The alpha of a frame painted over `base` put right (see `present`, which also shows it): for a window that shows
 /// its frame itself (the dock's notch, which adds its feet and fades).
 pub(crate) unsafe fn finish(hwnd: HWND, bits: *mut u32, w: i32, h: i32) {
