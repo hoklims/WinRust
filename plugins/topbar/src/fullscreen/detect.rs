@@ -41,10 +41,30 @@ pub(crate) unsafe fn quns_fullscreen() -> bool {
     windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut q) >= 0 && quns_is_fullscreen(q)
 }
 
-/// Does a fullscreen window keep its monitor while `fg` has the focus? Yes unless something else was brought up on that
-/// very monitor: working on another screen does not end a video or a game on this one.
-pub(crate) fn keeps_fullscreen(is_fg: bool, fg_is_desktop: bool, fg_on_its_monitor: bool) -> bool {
-    is_fg || fg_is_desktop || !fg_on_its_monitor
+/// Working on another screen leaves a fullscreen game in place, but Alt+Esc can lower it without minimizing it.
+pub(crate) fn keeps_fullscreen(is_fg: bool, fg_is_desktop: bool, fg_on_its_monitor: bool, covered: bool) -> bool {
+    is_fg || (!covered && (fg_is_desktop || !fg_on_its_monitor))
+}
+
+unsafe fn covered_on_monitor(w: HWND, bar: HWND, monitor: RECT) -> bool {
+    let mut seen = std::collections::HashSet::from([w]); // the Z-order can change during the walk
+    let mut above = w;
+    loop {
+        above = GetWindow(above, GW_HWNDPREV);
+        if above.is_null() || !seen.insert(above) {
+            return false;
+        }
+        if above == bar || second::is_bar(above) || IsWindowVisible(above) == 0 || IsIconic(above) != 0 {
+            continue;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(above, 14, &mut cloaked as *mut _ as *mut _, 4);
+        // Progman/WorkerW count too. Use the visible frame so a resize border on the next screen does not count.
+        let mut overlap: RECT = zeroed();
+        if cloaked == 0 && IntersectRect(&mut overlap, &snap::frame(above), &monitor) != 0 {
+            return true;
+        }
+    }
 }
 
 /// Every monitor a fullscreen window covers: the foreground one's, and those of windows seen fullscreen that still are.
@@ -73,7 +93,8 @@ pub(crate) unsafe fn fullscreen_monitors(bar: HWND) -> Vec<[i32; 4]> {
             mi.cbSize = size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(mon, &mut mi) == 0 { return false; }
             let m = mi.rcMonitor;
-            let keep = cloaked == 0 && window_covers_monitor(w, m, GetWindowLongW(w, GWL_STYLE) as u32, IsZoomed(w) != 0) && keeps_fullscreen(w == fg, desktop, mon == fg_mon);
+            let keep = cloaked == 0 && window_covers_monitor(w, m, GetWindowLongW(w, GWL_STYLE) as u32, IsZoomed(w) != 0)
+                && keeps_fullscreen(w == fg, desktop, mon == fg_mon, w != fg && covered_on_monitor(w, bar, m));
             if keep {
                 found.push([m.left, m.top, m.right, m.bottom]);
             }

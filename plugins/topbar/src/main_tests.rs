@@ -779,10 +779,25 @@ mod fullscreen_hold_tests {
 
     #[test]
     fn work_on_another_monitor_keeps_the_fullscreen_one() {
-        assert!(keeps_fullscreen(false, false, false)); // a window clicked on the other screen
-        assert!(keeps_fullscreen(false, true, true)); // the desktop spans every screen
-        assert!(keeps_fullscreen(true, false, true));
-        assert!(!keeps_fullscreen(false, false, true)); // another window brought up over it
+        assert!(keeps_fullscreen(false, false, false, false)); // a window clicked on the other screen
+        assert!(keeps_fullscreen(false, true, true, false)); // the desktop spans every screen
+        assert!(!keeps_fullscreen(false, false, true, false)); // another window brought up over it
+    }
+
+    #[test]
+    fn alt_esc_to_desktop_releases_a_covered_game() {
+        assert!(!keeps_fullscreen(false, true, true, true));
+    }
+
+    #[test]
+    fn alt_esc_to_another_monitor_releases_a_covered_game() {
+        assert!(!keeps_fullscreen(false, false, false, true));
+    }
+
+    #[test]
+    fn foreground_game_keeps_fullscreen_even_when_covered() {
+        assert!(keeps_fullscreen(true, false, true, false));
+        assert!(keeps_fullscreen(true, false, true, true));
     }
 }
 
