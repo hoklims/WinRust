@@ -68,7 +68,9 @@ mod share;
 mod thumbq; // which picture is made next: the rows on screen first
 mod viewmode;
 mod folders; // each folder's sort order and how often it is opened
+mod pics; // the thumbnails of folders seen before, the most used folders' longest
 mod wm;
+mod runtime_guard; // custom: crash breadcrumbs and a message pump that survives GetMessageW errors
 use wm::{WM_DESKCHANGED, WM_DESTHUMB, WM_DIRSIZE, WM_GO, WM_JOB, WM_LABEL_FULL, WM_LOOK, WM_NAV, WM_NET, WM_RENAMED, WM_RETRY, WM_SEARCH, WM_SELECT, WM_TAB, WM_TAB_DRAG, WM_TAB_DRAG_LEAVE, WM_TAB_MOVE, WM_THUMB};
 use places::*;
 use desktop::*;
@@ -461,7 +463,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TAB => {
                 let s = wm::TAB.take(wp);
                 if let Some((dir, name)) = parse_tab(s.strip_suffix('\0').unwrap_or(&s)) {
-                    tab_new();
+                    tab_new(h);
                     load(h, dir);
                     if let Some(n) = name { select_row(&n); }
                     if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
@@ -591,23 +593,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_THUMB => {
                 let (era, row, bmp) = wm::THUMB.take(wp);
                 let (list, himl, ghiml, grouped) = ST.with_borrow(|st| (st.list, st.himl, st.ghiml, st.grouped_icons));
+                let mut kept = false;
                 // a picture made for the size before a Ctrl+wheel step does not fit the new image list
                 let mut bm: windows_sys::Win32::Graphics::Gdi::BITMAP = std::mem::zeroed();
                 windows_sys::Win32::Graphics::Gdi::GetObjectW(bmp as _, size_of::<windows_sys::Win32::Graphics::Gdi::BITMAP>() as i32, &mut bm as *mut _ as _);
                 if wm::LISTING.is_live(era) && bm.bmWidth == thumb() {
-                    // the grouped icon view has its own taller image list, which leaves room above the picture for the heading
-                    let idx = if grouped {
-                        let gb = sh::pad_group(bmp as _);
-                        let i = if gb.is_null() { -1 } else { ImageList_Add(ghiml as _, gb as _, ptr::null_mut()) };
-                        if !gb.is_null() { windows_sys::Win32::Graphics::Gdi::DeleteObject(gb as _); }
-                        i
-                    } else {
-                        ImageList_Add(himl as _, bmp as _, ptr::null_mut())
-                    };
-                    let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
-                    if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
+                    let idx = pics::add(himl, ghiml, grouped, bmp);
+                    kept = idx >= 0 && ST.with_borrow_mut(|st| {
+                        let State { dir, rows, .. } = st;
+                        rows.get_mut(row).map(|r| { r.thumb = idx; pics::keep(dir, r, bmp); }).is_some()
+                    });
+                    if kept { put(list, LVM_REDRAWITEMS, row, row as isize); }
                 }
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+                if !kept { windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _); }
                 0
             }
             WM_DESTHUMB => {
@@ -772,6 +770,7 @@ unsafe fn toggle_fullscreen(h: HWND) { unsafe {
 }}
 
 fn main() {
+    runtime_guard::install();
     if env::args().nth(1).as_deref() == Some("--settings") {
         return winrust_common::settings::open_and_wait(&env::args().nth(2).unwrap_or_default());
     }
@@ -862,7 +861,7 @@ fn main() {
             win
         };
         let mut msg = std::mem::zeroed();
-        while winrust_common::msg::next(&mut msg) {
+        while runtime_guard::next_message(&mut msg) {
             let list = ST.with_borrow(|st| st.list);
             // Before translating or dispatching to the focused child: the list, address/search
             // edit and navigation all share the close-tab shortcut, but owned dialogs have their own root

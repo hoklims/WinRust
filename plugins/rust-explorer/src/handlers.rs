@@ -22,15 +22,16 @@ pub(super) unsafe fn look(row: usize) {
     let last = (row + 1..n).take_while(|&i| on_screen(i)).last().unwrap_or(row);
     thumbq::THUMBS.look_at(first, last);
     ST.with_borrow_mut(|st| if st.thumbs && !viewmode::small() {
-        let State { dir, rows, .. } = st;
-        for i in thumbq::neighbours(first, last, n) { ask_picture(dir, &mut rows[i], i); }
+        let State { dir, rows, himl, ghiml, grouped_icons, .. } = st;
+        for i in thumbq::neighbours(first, last, n) { ask_picture(dir, &mut rows[i], i, (*himl, *ghiml, *grouped_icons)); }
     });
 }
 
-/// Has the picture of row `i` made, unless it was asked for already.
-fn ask_picture(dir: &Path, r: &mut Row, i: usize) {
+/// Has the picture of row `i` made, unless it was asked for already or is kept from an earlier visit.
+fn ask_picture(dir: &Path, r: &mut Row, i: usize, (himl, ghiml, grouped): (isize, isize, bool)) {
     if r.thumb != -2 || r.hdr { return; }
-    r.thumb = -1;
+    r.thumb = pics::get(dir, r).map_or(-1, |bmp| unsafe { pics::add(himl, ghiml, grouped, bmp) });
+    if r.thumb >= 0 { return; }
     thumbq::THUMBS.push(thumbq::Ask { era: wm::LISTING.current(), row: i, path: dir.join(&r.name), make: false });
 }
 
@@ -135,11 +136,11 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match wp {
             1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
             2 => tab_close_at(h, lp as usize),
-            3 => tab_new(),
+            3 => tab_new(h),
             4 => nav(h, true),
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
-            7 => { clear_shares(); ui::nav_refresh(); reload(h) }
+            7 => { clear_shares(); ui::nav_refresh(); pics::forget(&cur_dir()); reload(h) }
             8 => viewmode::drop_down(h),
             9 => search_focus(),
             10..=14 => {
@@ -297,7 +298,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 // a request that arrives while ST is borrowed is skipped; icon extraction runs outside the borrow (#722)
                 let need_icon = ST.with(|c| {
                     let Ok(mut st) = c.try_borrow_mut() else { return None };
-                    let State { dir, rows, labels, thumbs, himl, grouped_icons, .. } = &mut *st;
+                    let State { dir, rows, labels, thumbs, himl, ghiml, grouped_icons, .. } = &mut *st;
                     let drives = this_pc(dir) && !ui::searching();
                     let i = usize::try_from(it.iItem).ok()?;
                     let n = rows.len();
@@ -320,7 +321,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     if it.mask & LVIF_STATE != 0 && it.stateMask & LVIS_CUT != 0 && !drives && clipcue::state(&dir.join(&r.name)) == clipcue::CUT { it.state |= LVIS_CUT; }
                     if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives && !viewmode::small() {
                         if r.thumb < 0 { look_soon(list, i); }
-                        ask_picture(dir, r, i);
+                        ask_picture(dir, r, i, (*himl, *ghiml, *grouped_icons));
                         it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                         // until the picture comes: the file type's icon, not an empty square (made below, outside the borrow).
                         // Not in the date-grouped icon view: its pictures sit in their own, taller image list (ghiml).
@@ -617,7 +618,7 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
             Action::ExplorerSearch => search_focus(),
             Action::ExplorerAddress => address_focus(),
             Action::ExplorerToggleView => toggle_view(h),
-            Action::ExplorerNewTab => { tab_new(); reload(h); }
+            Action::ExplorerNewTab => { tab_new(h); reload(h); }
             Action::ExplorerCloseTab => tab_close(h),
             Action::ExplorerNextTab => {
                 let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
@@ -648,6 +649,7 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
             Action::ExplorerRefresh => { // reload, then keep the selected rows (the renamed file) selected and in view
                 if showing_drives() { ui::nav_refresh(); }
                 let keep = if desk() { Vec::new() } else { paths.clone() };
+                pics::forget(&dir);
                 reload(h);
                 if !desk() && !keep.is_empty() { select_paths(&keep); }
             }
