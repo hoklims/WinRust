@@ -4,6 +4,8 @@
 use super::*;
 pub(super) use winrust_common::files::name_key;
 
+mod folder_path;
+
 #[derive(Clone, Copy)]
 pub(super) struct BucketCtx { pub(super) today: i64, pub(super) off: i64, pub(super) week_start: i64, pub(super) last_week_start: i64, pub(super) month_start: i64, pub(super) prev_month_start: i64, pub(super) year_start: i64 }
 
@@ -584,6 +586,7 @@ unsafe fn insert_icon_groups(list: HWND, specs: &[(String, i32)], present: [bool
 }
 
 pub(super) fn load(h: HWND, dir: PathBuf) {
+    let dir = folder_path::normalize(dir);
     let moved = ST.with_borrow(|st| st.dir != dir);
     if moved { wm::NETWORK_NAV.bump(); }
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed

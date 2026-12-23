@@ -5,13 +5,14 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire}}};
 
-/// Server of a bare `\\server` (or `\\server\`) UNC path: no share part. Such a path lists the server's shares.
+/// Recognize a bare UNC server before the folder is loaded so even `//server` lists shares on the network worker.
 pub(super) fn unc_server(p: &Path) -> Option<String> {
+    const SEP: [char; 2] = ['\\', '/'];
     let s = p.to_string_lossy();
-    let rest = s.strip_prefix(r"\\")?;
+    let rest = s.strip_prefix(SEP)?.strip_prefix(SEP)?;
     if rest.starts_with('?') || rest.starts_with('.') { return None; }
-    let rest = rest.trim_end_matches('\\');
-    if rest.is_empty() || rest.contains(['\\', '/']) { return None; }
+    let rest = rest.trim_end_matches(SEP);
+    if rest.is_empty() || rest.contains(SEP) { return None; }
     Some(rest.to_string())
 }
 
@@ -1016,9 +1017,11 @@ mod unc_tests {
     #[test]
     fn a_bare_server_lists_its_shares_and_a_share_root_goes_up_to_the_server() {
         assert_eq!(unc_server(Path::new(r"\\nas")), Some("nas".into()));
+        assert_eq!(unc_server(Path::new("//nas/")), Some("nas".into()));
+        assert_eq!(unc_server(Path::new(r"\/nas")), Some("nas".into()));
         assert_eq!(unc_server(Path::new(r"\\192.168.31.248")), Some("192.168.31.248".into()));
         assert_eq!(unc_server(Path::new(r"\\nas\")), Some("nas".into()));
-        for other in [r"\\nas\media", r"\\nas\media\films", r"C:\Users", r"\\?\UNC\nas\media", r"\\.\pipe\x", r"\\", "", r"/nas"] {
+        for other in [r"\\nas\media", "//nas/media", r"\\nas\media\films", r"C:\Users", r"\\?\UNC\nas\media", r"\\.\pipe\x", r"\\", "", r"/nas"] {
             assert_eq!(unc_server(Path::new(other)), None, "{other}");
         }
         assert_eq!(unc_root_server(Path::new(r"\\nas\media")), Some("nas".into()));
