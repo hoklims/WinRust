@@ -1,54 +1,84 @@
 //! Win+D without Explorer: minimize every app window, press again to bring the same windows back. `toggle_primary` does
 //! the same for the primary monitor's windows only; `toggle_shortcut` is what the Show desktop shortcut runs, one or the
 //! other by the user's choice. Used by reshell and topbar (keyboard hook) and rs-shell (when it is the shell).
-use std::{path::{Path, PathBuf}, sync::Mutex};
+use std::{path::{Path, PathBuf}, sync::Mutex, thread, time::{Duration, Instant}};
 use crate::window_list;
 use windows_sys::{
     core::BOOL,
     Win32::{Foundation::{HWND, LPARAM}, Graphics::{Dwm::DwmGetWindowAttribute, Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL, MonitorFromWindow}}, UI::WindowsAndMessaging::*},
 };
 
-/// The windows the last press minimized, and the ones that stayed open through it (a window that refuses to minimize).
-static HIDDEN: Mutex<(Vec<isize>, Vec<isize>)> = Mutex::new((Vec::new(), Vec::new()));
+/// Each toggle remembers only its own windows. A press takes the list out while it works.
+static HIDDEN: Mutex<Toggle> = Mutex::new(Toggle::EMPTY);
+static PRIMARY: Mutex<Toggle> = Mutex::new(Toggle::EMPTY);
+
+struct Toggle {
+    last: Option<Shown>,
+    pending: usize,
+}
+
+impl Toggle {
+    const EMPTY: Self = Self { last: Some(Shown { hidden: Vec::new(), stayed: Vec::new() }), pending: 0 };
+}
+
+/// Never hold the list lock across a window call or the wait. Replay overlapping presses on the updated list.
+fn press(state: &Mutex<Toggle>, act: impl FnOnce(&mut Shown) -> (usize, usize), again: impl FnOnce()) -> (usize, usize) {
+    let mut st = state.lock().unwrap();
+    let Some(mut shown) = st.last.take() else {
+        st.pending += 1;
+        return (0, 0);
+    };
+    drop(st);
+    let report = act(&mut shown);
+    let mut st = state.lock().unwrap();
+    st.last = Some(shown);
+    if st.pending != 0 {
+        st.pending -= 1;
+        drop(st);
+        again();
+    }
+    report
+}
 
 /// The next press brings the windows back if nothing changed since: they are all still minimized and no window was
 /// opened meanwhile. Anything else on screen means "minimize": after a window was brought back by hand the old list
 /// must not turn the next press into a silent "restore". A window that stays open however often it is minimized (a
 /// background app's helper window) does not count as "something opened": it kept every press from restoring.
 pub fn toggle() {
-    toggle_report();
+    thread::spawn(toggle_report);
 }
 
-/// `toggle`, and what it did: (windows minimized, windows brought back).
+/// Run on this thread and report (windows minimized, windows brought back), or (0, 0) if queued.
 pub fn toggle_report() -> (usize, usize) {
-    let mut st = HIDDEN.lock().unwrap();
-    unsafe {
-        let v = open_windows();
-        let untouched = !st.0.is_empty() && st.0.iter().all(|&h| IsWindow(h as HWND) == 0 || IsIconic(h as HWND) != 0) && v.iter().all(|h| st.1.contains(h));
-        if untouched || v.is_empty() {
-            // back in the order they lay in: the lowest first, so the one that was in front ends in front
-            st.0.iter().rev().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindow(h as HWND, SW_RESTORE); } });
-            let n = st.0.len();
-            *st = (Vec::new(), Vec::new());
-            (0, n)
-        } else {
-            v.iter().for_each(|&h| { ShowWindow(h as HWND, SW_MINIMIZE); });
-            let stayed = open_windows();
-            *st = (v.into_iter().filter(|h| !stayed.contains(h)).collect(), stayed);
-            (st.0.len(), 0)
-        }
-    }
+    press(&HIDDEN, |st| all_press(st, &mut Live), toggle)
 }
 
-/// The primary-monitor toggle's own list, apart from `HIDDEN`: neither toggle restores what the other minimized.
-static PRIMARY: Mutex<Shown> = Mutex::new(Shown { hidden: Vec::new(), stayed: Vec::new() });
+fn all_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
+    let open = d.open();
+    let untouched = !st.hidden.is_empty() && st.hidden.iter().all(|&h| !d.exists(h) || d.iconic(h)) && open.iter().all(|h| st.stayed.contains(h));
+    if untouched || open.is_empty() {
+        for &h in st.hidden.iter().rev() {
+            if d.exists(h) {
+                d.restore(h);
+            }
+        }
+        settle(d, &st.hidden, false);
+        let n = st.hidden.len();
+        *st = Shown::default();
+        return (0, n);
+    }
+    let tried = minimize(d, open, false);
+    st.stayed = d.open();
+    st.hidden = tried.into_iter().filter(|h| !st.stayed.contains(h)).collect();
+    (st.hidden.len(), 0)
+}
 
-/// What the last primary-monitor press did.
+/// What the last press did.
 #[derive(Default)]
 struct Shown {
     /// minimized by it, front first
     hidden: Vec<isize>,
-    /// open on the primary monitor right after it (windows that refuse to minimize)
+    /// still open right after it (including hung windows)
     stayed: Vec<isize>,
 }
 
@@ -63,13 +93,43 @@ enum Place {
     Other,
 }
 
-/// What the primary-monitor toggle needs from the windows, so the rule runs on fakes in tests.
+/// What the toggles need from the windows, so the rules run on fakes in tests.
 trait Desk {
     /// Open app windows on every monitor, front first.
     fn open(&self) -> Vec<isize>;
     fn place(&self, h: isize) -> Place;
+    fn exists(&self, h: isize) -> bool;
+    fn iconic(&self, h: isize) -> bool;
+    fn hung(&self, h: isize) -> bool;
     fn minimize(&mut self, h: isize);
     fn restore(&mut self, h: isize);
+    fn now(&self) -> Instant { Instant::now() }
+    fn wait(&mut self, time: Duration) { thread::sleep(time); }
+}
+
+/// Post the whole batch before counting the windows that stayed open.
+fn minimize(d: &mut impl Desk, open: Vec<isize>, primary: bool) -> Vec<isize> {
+    let mut tried = vec![];
+    for h in open {
+        if (!primary || d.place(h) == Place::Open) && !d.hung(h) {
+            d.minimize(h);
+            tried.push(h);
+        }
+    }
+    settle(d, &tried, true);
+    tried
+}
+
+/// One deadline for the batch, including restores: the next press must see the windows that came back.
+fn settle(d: &mut impl Desk, tried: &[isize], iconic: bool) {
+    let deadline = d.now() + Duration::from_millis(150);
+    while tried.iter().any(|&h| d.exists(h) && d.iconic(h) != iconic) {
+        let left = deadline.saturating_duration_since(d.now());
+        if left.is_zero() {
+            break;
+        }
+        d.wait(left.min(Duration::from_millis(10)));
+    }
 }
 
 /// `toggle` for the primary monitor's windows only. Windows on other monitors are never touched and never decide
@@ -77,12 +137,12 @@ trait Desk {
 /// or brought back, since it may have closed, been restored by hand, stopped being an app window or moved to another
 /// monitor since it was listed. Only windows this toggle really minimized come back.
 pub fn toggle_primary() {
-    toggle_primary_report();
+    thread::spawn(toggle_primary_report);
 }
 
-/// `toggle_primary`, and what it did: (windows minimized, windows brought back).
+/// Like `toggle_report`, only on the primary monitor.
 pub fn toggle_primary_report() -> (usize, usize) {
-    primary_press(&mut PRIMARY.lock().unwrap(), &mut Live)
+    press(&PRIMARY, |st| primary_press(st, &mut Live), toggle_primary)
 }
 
 /// The rule of `toggle`, on the primary monitor: the list comes back when every window open there now is one that
@@ -92,23 +152,18 @@ fn primary_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
     let open = open_on_primary(d);
     if !st.hidden.is_empty() && open.iter().all(|h| st.stayed.contains(h)) {
         // back in the order they lay in: the lowest first, so the one that was in front ends in front
-        let mut back = 0;
+        let mut back = vec![];
         for &h in st.hidden.iter().rev() {
             if d.place(h) == Place::Iconic {
                 d.restore(h);
-                back += 1;
+                back.push(h);
             }
         }
+        settle(d, &back, false);
         *st = Shown::default();
-        return (0, back);
+        return (0, back.len());
     }
-    let mut tried = vec![];
-    for h in open {
-        if d.place(h) == Place::Open {
-            d.minimize(h);
-            tried.push(h);
-        }
-    }
+    let tried = minimize(d, open, true);
     let stayed = open_on_primary(d);
     st.hidden = tried.into_iter().filter(|&h| d.place(h) == Place::Iconic).collect();
     st.stayed = stayed;
@@ -138,12 +193,24 @@ impl Desk for Live {
         }
     }
 
+    fn exists(&self, h: isize) -> bool {
+        unsafe { IsWindow(h as HWND) != 0 }
+    }
+
+    fn iconic(&self, h: isize) -> bool {
+        unsafe { IsIconic(h as HWND) != 0 }
+    }
+
+    fn hung(&self, h: isize) -> bool {
+        unsafe { IsHungAppWindow(h as HWND) != 0 }
+    }
+
     fn minimize(&mut self, h: isize) {
-        unsafe { ShowWindow(h as HWND, SW_MINIMIZE) };
+        unsafe { ShowWindowAsync(h as HWND, SW_MINIMIZE) };
     }
 
     fn restore(&mut self, h: isize) {
-        unsafe { ShowWindow(h as HWND, SW_RESTORE) };
+        unsafe { ShowWindowAsync(h as HWND, SW_RESTORE) };
     }
 }
 
@@ -233,7 +300,7 @@ fn is_desktop_class(c: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Desk, Place, Shown, primary_press};
+    use super::{Desk, Duration, Instant, Mutex, Place, Shown, Toggle, all_press, press, primary_press};
 
     #[test]
     fn desktop_classes() {
@@ -270,7 +337,7 @@ mod tests {
     }
 
     /// A fake window: on the primary monitor (its restore spot when minimized), an app window the toggles may touch,
-    /// minimized, closed, refuses to minimize.
+    /// minimized, closed, refuses to minimize, hung.
     #[derive(Clone, Copy)]
     struct W {
         h: isize,
@@ -279,6 +346,7 @@ mod tests {
         iconic: bool,
         closed: bool,
         stubborn: bool,
+        hung: bool,
     }
 
     /// Fake windows in z-order, front first. `on_act` runs once, at the next minimize or restore: another window
@@ -289,21 +357,27 @@ mod tests {
         on_act: Option<fn(&mut Vec<W>)>,
         focus: isize,
         log: Vec<(char, isize)>,
+        clock: Option<Instant>,
+        elapsed: Duration,
+        delayed: Option<isize>,
+        state: Option<std::sync::Arc<Mutex<Toggle>>>,
     }
 
     fn w(h: isize, primary: bool) -> W {
-        W { h, primary, app: true, iconic: false, closed: false, stubborn: false }
+        W { h, primary, app: true, iconic: false, closed: false, stubborn: false, hung: false }
     }
 
     impl Fake {
         fn new(ws: Vec<W>) -> Self {
-            Fake { ws, ..Default::default() }
+            Fake { ws, clock: Some(Instant::now()), ..Default::default() }
         }
         fn get(&mut self, h: isize) -> &mut W {
             self.ws.iter_mut().find(|w| w.h == h).unwrap()
         }
-        fn iconic(&self, h: isize) -> bool {
-            self.ws.iter().any(|w| w.h == h && w.iconic)
+        fn check_unlocked(&self) {
+            if let Some(state) = &self.state {
+                assert!(state.try_lock().is_ok(), "window call under the toggle lock");
+            }
         }
         fn take_log(&mut self) -> Vec<(char, isize)> {
             std::mem::take(&mut self.log)
@@ -312,31 +386,63 @@ mod tests {
 
     impl Desk for Fake {
         fn open(&self) -> Vec<isize> {
+            self.check_unlocked();
             self.ws.iter().filter(|w| !w.closed && w.app && !w.iconic).map(|w| w.h).collect()
         }
         fn place(&self, h: isize) -> Place {
+            self.check_unlocked();
             match self.ws.iter().find(|w| w.h == h) {
                 Some(w) if !w.closed && w.app && w.primary => if w.iconic { Place::Iconic } else { Place::Open },
                 _ => Place::Other,
             }
         }
+        fn exists(&self, h: isize) -> bool {
+            self.check_unlocked();
+            self.ws.iter().any(|w| w.h == h && !w.closed)
+        }
+        fn iconic(&self, h: isize) -> bool {
+            self.check_unlocked();
+            self.ws.iter().any(|w| w.h == h && w.iconic)
+        }
+        fn hung(&self, h: isize) -> bool {
+            self.check_unlocked();
+            self.ws.iter().any(|w| w.h == h && w.hung)
+        }
+        fn now(&self) -> Instant {
+            self.clock.unwrap() + self.elapsed
+        }
+        fn wait(&mut self, time: Duration) {
+            self.check_unlocked();
+            self.elapsed += time;
+            assert!(time > Duration::ZERO && self.elapsed <= Duration::from_secs(1));
+            if let Some(h) = self.delayed.take() {
+                let w = self.get(h);
+                w.iconic = !w.iconic;
+            }
+        }
         fn minimize(&mut self, h: isize) {
+            self.check_unlocked();
             self.log.push(('m', h));
             if let Some(f) = self.on_act.take() {
                 f(&mut self.ws);
             }
-            let w = self.get(h);
-            w.iconic |= !w.stubborn;
+            if self.delayed != Some(h) {
+                let w = self.get(h);
+                w.iconic |= !w.stubborn && !w.hung;
+            }
             if self.focus == h {
                 self.focus = 0;
             }
         }
         fn restore(&mut self, h: isize) {
+            self.check_unlocked();
             self.log.push(('r', h));
             if let Some(f) = self.on_act.take() {
                 f(&mut self.ws);
             }
-            self.get(h).iconic = false;
+            if self.delayed != Some(h) {
+                self.get(h).iconic = false;
+            }
             self.focus = h;
         }
     }
@@ -531,6 +637,66 @@ mod tests {
         d.ws.push(w(6, false));
         assert_eq!(primary_press(&mut st, &mut d), (0, 1));
         assert!(!d.iconic(6));
+    }
+
+    #[test]
+    fn both_toggles_wait_once_for_the_batch_without_locking_the_list() {
+        let rules: [fn(&mut Shown, &mut Fake) -> (usize, usize); 2] = [all_press, primary_press];
+        for rule in rules {
+            let state = std::sync::Arc::new(Mutex::new(Toggle::EMPTY));
+            let mut d = Fake::new(vec![w(1, true), W { hung: true, ..w(2, true) }, w(3, true)]);
+            d.state = Some(state.clone());
+            d.delayed = Some(1);
+            assert_eq!(press(&state, |st| rule(st, &mut d), || unreachable!()), (2, 0));
+            assert_eq!(d.take_log(), [('m', 1), ('m', 3)]);
+            assert_eq!(d.elapsed, Duration::from_millis(10));
+            d.delayed = Some(3);
+            assert_eq!(press(&state, |st| rule(st, &mut d), || unreachable!()), (0, 2));
+            assert_eq!(d.take_log(), [('r', 3), ('r', 1)]);
+            assert_eq!(press(&state, |st| rule(st, &mut d), || unreachable!()), (2, 0));
+            assert_eq!(d.take_log(), [('m', 1), ('m', 3)]);
+        }
+    }
+
+    #[test]
+    fn an_overlapping_press_uses_the_list_after_it_is_stored() {
+        let state = Mutex::new(Toggle::EMPTY);
+        let mut replayed = false;
+        let first = press(&state, |st| {
+            assert!(state.try_lock().is_ok());
+            assert_eq!(press(&state, |_| unreachable!(), || unreachable!()), (0, 0));
+            st.hidden.push(1);
+            (1, 0)
+        }, || {
+            assert!(state.try_lock().is_ok());
+            let mut d = Fake::new(vec![W { iconic: true, ..w(1, true) }]);
+            assert_eq!(press(&state, |st| all_press(st, &mut d), || unreachable!()), (0, 1));
+            assert_eq!(d.take_log(), [('r', 1)]);
+            replayed = true;
+        });
+        assert_eq!(first, (1, 0));
+        assert!(replayed);
+    }
+
+    #[test]
+    fn windows_that_never_minimize_share_one_deadline() {
+        let mut st = Shown::default();
+        let mut d = Fake::new(vec![W { stubborn: true, ..w(1, false) }, W { stubborn: true, ..w(2, true) }]);
+        assert_eq!(all_press(&mut st, &mut d), (0, 0));
+        assert_eq!(d.elapsed, Duration::from_millis(150));
+        assert_eq!(st.stayed, [1, 2]);
+    }
+
+    #[test]
+    fn a_hung_window_is_skipped_and_does_not_block_the_restore() {
+        let mut st = Shown::default();
+        let mut d = Fake::new(vec![W { hung: true, ..w(1, true) }, w(2, true)]);
+        assert_eq!(primary_press(&mut st, &mut d), (1, 0));
+        assert_eq!(d.take_log(), [('m', 2)]);
+        assert_eq!(st.hidden, [2]);
+        assert_eq!(st.stayed, [1]);
+        assert_eq!(primary_press(&mut st, &mut d), (0, 1));
+        assert_eq!(d.take_log(), [('r', 2)]);
     }
 
     #[test]
