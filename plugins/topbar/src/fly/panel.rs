@@ -39,8 +39,8 @@ pub fn close() {
         if winrust_common::motion::enabled() {
             GHOST.set((h, now_ms(), FIN.get()));
             KillTimer(h, 1);
-            KillTimer(h, 2);
-            SetTimer(h, 3, 15, None);
+            frame::cancel(h, Frame::Paint);
+            frame::request(h, Frame::Step);
         } else {
             DestroyWindow(h); // with Windows' animation effects off there is no fade-out
         }
@@ -75,12 +75,9 @@ pub(super) unsafe fn anim_step(hw: HWND) {
     if crate::mac() {
         if hw == g {
             kill_ghost();
-        } else {
-            if hw == FH.get() {
-                let (x, y) = FIN.get();
-                SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            KillTimer(hw, 3);
+        } else if hw == FH.get() {
+            let (x, y) = FIN.get();
+            SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         return;
     }
@@ -92,9 +89,6 @@ pub(super) unsafe fn anim_step(hw: HWND) {
             let (x, y) = FIN.get();
             SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
             SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            KillTimer(hw, 3);
-        } else {
-            KillTimer(hw, 3);
         }
         return;
     }
@@ -105,17 +99,17 @@ pub(super) unsafe fn anim_step(hw: HWND) {
         SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             kill_ghost();
+        } else {
+            frame::request(hw, Frame::Step);
         }
     } else if hw == FH.get() {
         let p = opening_opacity(now);
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if now.saturating_sub(T0.get()) >= 220 {
-            KillTimer(hw, 3);
+        if now.saturating_sub(T0.get()) < 220 {
+            frame::request(hw, Frame::Step);
         }
-    } else {
-        KillTimer(hw, 3);
     }
 }
 

@@ -263,9 +263,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     }
     SelectObject(dc, of);
     if BUSY.get() {
-        SetTimer(hwnd, 4, 16, None); // next animation frame
-    } else {
-        KillTimer(hwnd, 4);
+        frame::request(hwnd, Frame::Paint);
     }
     // the charging bars move: a repaint per step, only while charging
     let (pct, ac) = BAT.get();

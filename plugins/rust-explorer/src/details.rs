@@ -16,7 +16,6 @@ use windows_sys::Win32::{Graphics::Gdi::*, UI::Input::KeyboardAndMouse::{TME_LEA
 const PROP_KEY: i32 = 7100; // hover / press easing key of the Properties button
 const GRIP_KEY: i32 = 7200; // hover easing key of the left-edge drag grip (its own window's hover map)
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
-const TIMER_DRAG: usize = 1; // coalesces pointer moves into 8 ms layout steps while the grip is dragged
 use crate::wm::WM_PREVIEW;
 
 const W_DIP: i32 = 300; // default pane width
@@ -60,7 +59,6 @@ thread_local! {
     static GRIP_HOT: Cell<bool> = const { Cell::new(false) }; // the pointer rests on the left-edge grip
     static W_CUR: Cell<i32> = const { Cell::new(-1) }; // remembered width in DIP
     static DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // (screen x at drag start, pane width px at drag start)
-    static PENDING: Cell<Option<i32>> = const { Cell::new(None) }; // DIP width asked for by the latest pointer move, laid out on the next tick
     static ICON: RefCell<Option<(i32, i32, isize)>> = const { RefCell::new(None) }; // (image index, px, HBITMAP) of the icon shown
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) }; // the picture preview on screen
     static PREVIEW_ASKED: RefCell<Option<(PathBuf, i32)>> = const { RefCell::new(None) }; // the (path, px) last requested
@@ -881,32 +879,36 @@ unsafe fn dragged_width(h: HWND, start_w: i32, start_x: i32, cur_x: i32) -> i32 
     ((px as f32 / ui::scale().max(0.01)).round() as i32).clamp(MIN_W_DIP, MAX_W_DIP)
 }
 
-/// Ends a drag: stops the clock, lays the pane out at the final width under the pointer and saves it.
-unsafe fn finish_drag(h: HWND, start_x: i32, start_w: i32) {
-    KillTimer(h, TIMER_DRAG);
-    ui::timer_precise(false);
+// Sample the latest position once per frame, and once more on release even between frames.
+unsafe fn resize_drag(h: HWND, start_x: i32, start_w: i32) {
     let mut pt: POINT = std::mem::zeroed();
     GetCursorPos(&mut pt);
     let dip = dragged_width(h, start_w, start_x, pt.x);
-    PENDING.set(None);
     if W_CUR.replace(dip) != dip { ui::relayout_pane(h); }
+}
+
+unsafe fn finish_drag(h: HWND, start_x: i32, start_w: i32) {
+    frame::cancel(h, Frame::Step);
+    resize_drag(h, start_x, start_w);
     save_w();
     InvalidateRect(h, ptr::null(), 0);
 }
 
 pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(tick) = frame::message(h, m, wp) {
+        match tick {
+            Frame::Paint => _ = InvalidateRect(h, ptr::null(), 0),
+            Frame::Step => {
+                if let Some((x, w)) = DRAG.get() { resize_drag(h, x, w); }
+            }
+        }
+        return 0;
+    }
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     match m {
         WM_PAINT => { paint(h); 0 }
         WM_ERASEBKGND => 1,
         WM_SIZE => { InvalidateRect(h, ptr::null(), 0); 0 }
-        WM_TIMER if wp == TIMER_DRAG => {
-            if let Some(dip) = PENDING.take() {
-                if W_CUR.get() != dip { W_CUR.set(dip); ui::relayout_pane(h); }
-            }
-            0
-        }
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); 0 }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
             let max = MAX_SCROLL.get();
@@ -935,13 +937,8 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             0
         }
         WM_MOUSEMOVE => {
-            if let Some((start_x, start_w)) = DRAG.get() {
-                let mut pt: POINT = std::mem::zeroed();
-                GetCursorPos(&mut pt);
-                let dip = dragged_width(h, start_w, start_x, pt.x);
-                // only remember the width: the 8 ms timer lays out and repaints the list and the pane together, so a flood of
-                // pointer messages cannot starve the paint of the pane on the right
-                if W_CUR.get() != dip { PENDING.set(Some(dip)); }
+            if DRAG.get().is_some() {
+                frame::request(h, Frame::Step);
                 return 0;
             }
             let mut cr: RECT = std::mem::zeroed();
@@ -994,9 +991,6 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 let mut pt: POINT = std::mem::zeroed();
                 GetCursorPos(&mut pt);
                 DRAG.set(Some((pt.x, cr.right)));
-                PENDING.set(None);
-                ui::timer_precise(true);
-                SetTimer(h, TIMER_DRAG, 8, None);
                 SetCapture(h);
                 SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE));
                 InvalidateRect(h, ptr::null(), 0);
@@ -1069,17 +1063,13 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
         }
         WM_COPY => { copy_selection(h); 0 }
         WM_DESTROY => {
-            if DRAG.take().is_some() {
-                KillTimer(h, TIMER_DRAG);
-                ui::timer_precise(false);
-            }
+            DRAG.set(None);
             SEL_DRAG.set(false);
             TEXT_HOT.set(false);
             SELECTION.with_borrow_mut(|s| *s = None);
             SCROLL.set(0);
             MAX_SCROLL.set(0);
             CONTENT_KEY.with_borrow_mut(|k| *k = None);
-            PENDING.set(None);
             PREVIEW_GEN.fetch_add(1, Ord::Relaxed); // a decode still on its way is stale now
             PREVIEW_ASKED.with_borrow_mut(|a| *a = None);
             if let Some(old) = PREVIEW.with_borrow_mut(|p| p.take()) { drop_bitmap(old.bmp); }
