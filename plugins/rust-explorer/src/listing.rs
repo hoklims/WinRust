@@ -593,6 +593,7 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     let sort = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
     let set_sort = |(col, asc)| { SORT_COL.store(col, Relaxed); SORT_ASC.store(asc, Relaxed); };
     if !desk() {
+        if moved { remember_scroll(); }
         set_sort(folders::sort_of(&dir)); // each folder has its own
         clear_search_live();
         ui::set_search(None); // a folder again: the pill shows its path, and rows group again

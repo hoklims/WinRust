@@ -10,8 +10,10 @@ pub(super) fn nav(h: HWND, back: bool) {
     let to = ST.with_borrow_mut(|st| if back { st.hist.back() } else { st.hist.forward() });
     if let Some(p) = to {
         NAV.store(true, Relaxed);
-        load(h, p);
+        load(h, p.clone());
         NAV.store(false, Relaxed);
+        let scroll = SCROLLS.with_borrow(|m| m.get(&p).copied()).filter(|_| cur_dir() == p);
+        if let (Some(list), Some(scroll)) = (active_list(), scroll) { restore_tab_scroll(list, scroll); }
     }
 }
 
@@ -259,6 +261,13 @@ fn tab_scroll() -> Option<TabScroll> {
     }
 }
 
+thread_local! { static SCROLLS: RefCell<std::collections::HashMap<PathBuf, TabScroll>> = RefCell::new(std::collections::HashMap::new()); }
+
+/// Where the folder about to be left is scrolled to: Back and Forward return there.
+pub(super) fn remember_scroll() {
+    if let Some(s) = tab_scroll() { SCROLLS.with_borrow_mut(|m| { m.insert(cur_dir(), s); }); }
+}
+
 fn save_tab_view() -> Option<TabScroll> {
     let scroll = tab_scroll();
     // A phone's display names are not stable item identities; search results can span folders.
@@ -321,16 +330,18 @@ fn load_tab(h: HWND, i: usize) -> bool {
     true
 }
 
-/// Opens a new tab on the current folder.
-pub(super) fn tab_new() {
+/// Opens a new tab on This PC, like Explorer's Ctrl+T (a tab that copied the current folder was confusing).
+/// `h` is the main window: loading with the chrome handle mis-lays the list out.
+pub(super) fn tab_new(h: HWND) {
     wm::NETWORK_NAV.bump();
-    let scroll = save_tab_view();
+    let _scroll = save_tab_view();
     let tab = ST.with_borrow_mut(|st| {
-        st.tabs.push(Tab { dir: st.dir.clone(), scroll, selected: None });
+        st.tabs.push(Tab { dir: PathBuf::from(THIS_PC), scroll: None, selected: None });
         st.active = st.tabs.len() - 1;
         st.tab
     });
     tab_text(tab, 0, "", true);
+    load(h, PathBuf::from(THIS_PC));
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).

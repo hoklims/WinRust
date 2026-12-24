@@ -1,4 +1,5 @@
-//! rust-explorer: what is remembered about each folder: its sort order and how often it is opened. %APPDATA%\rust-explorer\folders.txt, one folder per line:
+//! rust-explorer: what is remembered about each folder: its sort order and how often it is opened (frequent folders keep
+//! their pictures longest, see `pics.rs`). %APPDATA%\rust-explorer\folders.txt, one folder per line:
 //! `column ascending` (or `-`), score, day of the last visit and path, separated by tabs.
 
 use super::*;
@@ -12,6 +13,8 @@ struct Folder { sort: Option<(usize, bool)>, score: f32, day: u32, path: String 
 impl Folder {
     fn score_on(&self, today: u32) -> f32 { self.score * 0.5f32.powf(today.saturating_sub(self.day) as f32 / HALF_LIFE) }
 }
+
+thread_local! { static KNOWN: RefCell<Vec<Folder>> = const { RefCell::new(Vec::new()) }; } // the file as of the last visit
 
 fn parse(text: &str) -> Vec<Folder> {
     text.lines().filter_map(|l| {
@@ -39,7 +42,6 @@ fn entry<'a>(v: &'a mut Vec<Folder>, path: &str, today: u32) -> &'a mut Folder {
     &mut v[i]
 }
 
-/// One point per visit, halved every month: the least used folders are forgotten first.
 fn visit(v: &mut Vec<Folder>, path: &str, today: u32) {
     let f = entry(v, path, today);
     (f.score, f.day) = (f.score_on(today) + 1.0, today);
@@ -72,6 +74,7 @@ fn change(edit: impl FnOnce(&mut Vec<Folder>)) {
     let tmp = f.with_file_name(format!("folders.{}.tmp", std::process::id()));
     let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
     if fs::write(&tmp, format(&v)).and_then(|_| fs::rename(&tmp, &f)).is_err() { let _ = fs::remove_file(&tmp); }
+    KNOWN.set(v);
 }
 
 /// The order `dir` is shown in, (column, ascending): the one picked there, else Downloads newest first and the rest by name.
@@ -88,6 +91,11 @@ pub(super) fn remember_sort(dir: &Path) {
 /// `dir` was opened.
 pub(super) fn visited(dir: &Path) {
     if !this_pc(dir) { change(|v| visit(v, &dir.to_string_lossy(), today())); }
+}
+
+/// How much `dir` is used: one point per visit, halved every month.
+pub(super) fn score(dir: &Path) -> f32 {
+    KNOWN.with_borrow(|v| find(v, &dir.to_string_lossy()).map_or(0.0, |f| f.score_on(today())))
 }
 
 #[cfg(test)]
