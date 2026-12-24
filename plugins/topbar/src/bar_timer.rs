@@ -102,10 +102,6 @@ pub(super) unsafe fn on_timer(hwnd: HWND, wp: WPARAM) {
             drop_target::poll(); // a drag held over a button of an elevated bar (no drop target there) brings its window forward
         }
         _ if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
-        _ if wp == 4 => {
-            InvalidateRect(hwnd, null(), 0);
-        }
-        _ if wp == 5 => bar_step(hwnd),
         _ if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst; defer until a slide lands so
             // EnumWindows / WM_GETICON / multi-bar repaints do not hitch the bar animation

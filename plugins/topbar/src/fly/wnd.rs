@@ -11,8 +11,11 @@ pub(super) unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LP
 }
 
 unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_TIMER && wp == 3 {
-        anim_step(hw); // also for the fading-out ghost window
+    if let Some(tick) = frame::message(hw, msg, wp) {
+        match tick {
+            Frame::Paint => _ = InvalidateRect(hw, null(), 0),
+            Frame::Step => anim_step(hw), // also for the fading-out ghost window
+        }
         return 0;
     }
     if hw != FH.get() {
@@ -112,14 +115,11 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         WM_DROPFILES => on_files(hw, wp as HDROP),
-        WM_TIMER if wp == 2 => {
-            InvalidateRect(hw, null(), 0);
-        }
         WM_TIMER if wp == CARET_TIMER_ID => {
             CARET_ON.set(!CARET_ON.get());
             InvalidateRect(hw, null(), 0);
         }
-        WM_TIMER => {
+        WM_TIMER if wp == 1 => {
             if k == Kind::Cal {
                 crate::notif::refresh();
             }

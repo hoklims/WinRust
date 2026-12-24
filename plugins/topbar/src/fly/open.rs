@@ -184,7 +184,7 @@ pub(super) fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) 
             SetTimer(hw, 1, 1000, None);
         }
         if animate || glass {
-            SetTimer(hw, 3, 15, None);
+            frame::request(hw, Frame::Step);
         }
     }
 }

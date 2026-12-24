@@ -21,6 +21,8 @@ pub mod dwrite;
 pub mod eco;
 pub mod fg;
 pub mod files;
+#[cfg(feature = "frames")]
+pub mod frame;
 pub mod icons;
 pub mod install;
 pub mod journal;

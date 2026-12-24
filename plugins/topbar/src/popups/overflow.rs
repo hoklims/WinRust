@@ -151,7 +151,7 @@ pub(crate) unsafe fn fly_toggle() {
     SetWindowPos(w, HWND_TOPMOST, x, y + slide, fw, fh, SWP_SHOWWINDOW);
     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
     if animate {
-        SetTimer(w, 1, 15, None);
+        frame::request(w, Frame::Step);
     }
     SetForegroundWindow(w); // Escape dismisses the panel while it has focus
 }
@@ -162,7 +162,7 @@ pub(super) unsafe fn hide_tray_flyout(window: HWND) {
     FHOT.set(-1);
     TRAY_MENU_OWNER.set(0);
     TRAY_MENU_UNTIL.set(0);
-    KillTimer(window, 1);
+    frame::cancel(window, Frame::Step);
     ShowWindow(window, SW_HIDE);
     let bar = BAR.load(Relaxed) as HWND;
     if !bar.is_null() {
